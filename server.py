@@ -4,10 +4,11 @@ Secrets come from environment variables only:
   GARMIN_API_KEY   your Garmin Connect Personal API key
   MCP_AUTH_TOKEN   a long random string; paste the same value into Poke's "API Key" field
 Optional:
-  GARMIN_API_BASE  default https://apis.garmin.com/wellness-api/rest
+  GARMIN_API_BASE  default https://personal.connectapi.garmin.com
   PORT             default 8000
 """
 import asyncio
+import base64
 import datetime as dt
 import json
 import os
@@ -20,25 +21,23 @@ from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
-TOKEN_URL = (
-    "https://personal.connectapi.garmin.com/personalapitoken-service/"
-    "personal-api/personal-api-key/token"
-)
-API_BASE = os.getenv("GARMIN_API_BASE", "https://apis.garmin.com/wellness-api/rest").rstrip("/")
-MAX_DAYS = 14
+BASE = os.getenv("GARMIN_API_BASE", "https://personal.connectapi.garmin.com").rstrip("/")
+TOKEN_URL = f"{BASE}/personalapitoken-service/personal-api/personal-api-key/token"
 
 INSTRUCTIONS = """\
 Garmin Connect data for the owner of this server (one person's own watch/health data).
 Use these tools when the user asks about their Garmin data: steps, heart rate, sleep,
-stress, body battery-style daily stats, workouts/activities, weight/body composition.
-- Dates are YYYY-MM-DD in UTC. If the user says "today" or "last night", pass today's
-  date (sleep for last night is usually under today's date).
-- Start with garmin_daily_summary for general "how was my day" questions,
-  garmin_sleep for sleep, garmin_activities for workouts.
+stress, HRV, body battery, workouts/activities, weight.
+- Dates are YYYY-MM-DD. `date` is the LAST day to include; `days` is how many days back
+  from it (so days=7 means the last week). Default date is today (UTC), so if the user
+  is in a timezone ahead of UTC and asks about "today", pass their local date.
+- Start with garmin_daily_summary for general "how was my day / week" questions,
+  garmin_sleep for sleep, garmin_activities for workouts, garmin_hrv / garmin_body_battery
+  for recovery.
 - Data syncs from the watch to Garmin Connect first, so very recent data can be missing
   until the watch has synced.
-- Keep requests to short date ranges (a few days) unless the user asks for a trend.
-- garmin_raw_get is a fallback for endpoints without a dedicated tool.
+- Weight values are in grams. Keep ranges short unless the user asks for a trend.
+- garmin_raw_get is a fallback for any other Garmin Personal API path.
 """
 
 mcp = FastMCP(name="Garmin", instructions=INSTRUCTIONS)
@@ -53,8 +52,17 @@ def _client() -> httpx.AsyncClient:  # overridden in tests
     return httpx.AsyncClient(timeout=30)
 
 
+def _jwt_exp(tok: str) -> float | None:
+    try:
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
+    except Exception:
+        return None
+
+
 async def _access_token(force: bool = False) -> str:
-    api_key = os.getenv("GARMIN_API_KEY")
+    api_key = (os.getenv("GARMIN_API_KEY") or "").strip()
     if not api_key:
         raise RuntimeError("GARMIN_API_KEY is not set on the server.")
     async with _token_lock:
@@ -68,21 +76,23 @@ async def _access_token(force: bool = False) -> str:
                 "Create a new Personal API key in Garmin Connect and update GARMIN_API_KEY."
             )
         r.raise_for_status()
-        try:
+        text = r.text.strip()
+        tok = text
+        if text.startswith("{"):  # tolerate a JSON response too
             body = r.json()
-            tok = body.get("access_token") or body.get("accessToken") or body.get("token")
-            ttl = int(body.get("expires_in", 23 * 3600))
-        except Exception:
-            tok, ttl = r.text.strip().strip('"'), 23 * 3600
+            tok = body.get("access_token") or body.get("accessToken") or body.get("token") or ""
+        tok = tok.strip().strip('"')
         if not tok:
             raise RuntimeError("Garmin token response had no access token.")
+        exp = _jwt_exp(tok) or (time.time() + 23 * 3600)
         _token["value"] = tok
-        _token["expires"] = time.time() + min(ttl, 23 * 3600) - 60
+        _token["expires"] = min(exp, time.time() + 23 * 3600) - 120
         return tok
 
 
 async def _get(path: str, params: dict | None = None):
-    url = path if path.startswith("http") else f"{API_BASE}/{path.lstrip('/')}"
+    url = path if path.startswith("http") else f"{BASE}/{path.lstrip('/')}"
+    r = None
     for attempt in (0, 1):
         tok = await _access_token(force=bool(attempt))
         async with _client() as c:
@@ -90,20 +100,14 @@ async def _get(path: str, params: dict | None = None):
         if r.status_code == 401 and attempt == 0:
             continue  # token expired early; refresh once
         break
-    if r.status_code == 404:
-        raise RuntimeError(f"Garmin returned 404 for {path}. That endpoint may not be available for personal keys.")
     if r.status_code == 429:
         raise RuntimeError("Garmin rate limit hit. Try again in a minute.")
-    r.raise_for_status()
+    if r.status_code >= 400:
+        raise RuntimeError(f"Garmin returned HTTP {r.status_code} for {path}: {r.text[:300]}")
     try:
         return r.json()
     except Exception:
         return {"raw": r.text[:2000]}
-
-
-def _day_bounds(day: dt.date) -> tuple[int, int]:
-    start = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc)
-    return int(start.timestamp()), int((start + dt.timedelta(days=1)).timestamp()) - 1
 
 
 def _parse_date(s: str | None) -> dt.date:
@@ -112,59 +116,92 @@ def _parse_date(s: str | None) -> dt.date:
     return dt.date.fromisoformat(s)
 
 
-async def _range(endpoint: str, date: str | None, days: int):
-    """Garmin pull endpoints take a window of at most 24h, so fetch one day at a time."""
-    days = max(1, min(int(days), MAX_DAYS))
+def _window(date: str | None, days: int, max_days: int) -> tuple[str, str]:
+    days = max(1, min(int(days), max_days))
     end = _parse_date(date)
-    out = []
-    for i in range(days):
-        day = end - dt.timedelta(days=i)
-        s, e = _day_bounds(day)
-        data = await _get(endpoint, {"uploadStartTimeInSeconds": s, "uploadEndTimeInSeconds": e})
-        out.append({"date": day.isoformat(), "data": data})
-    return out
+    return (end - dt.timedelta(days=days - 1)).isoformat(), end.isoformat()
 
 
 # --- Tools -----------------------------------------------------------------
 
 @mcp.tool
 async def garmin_daily_summary(date: str | None = None, days: int = 1):
-    """Daily totals: steps, distance, calories, heart rate (resting/avg/max), stress, floors.
-    date = last day to include (YYYY-MM-DD, default today UTC); days = how many days back (max 14)."""
-    return await _range("dailies", date, days)
+    """Daily totals: steps, distance, calories, heart rate (resting/avg/max), stress, intensity minutes.
+    date = last day to include (YYYY-MM-DD, default today UTC); days = how many days back (max 60)."""
+    a, b = _window(date, days, 60)
+    return await _get("usersummary-service/v2/dailysummaries", {"startDate": a, "endDate": b})
 
 
 @mcp.tool
 async def garmin_sleep(date: str | None = None, days: int = 1):
-    """Sleep sessions: duration, stages (deep/light/REM/awake), sleep score and SpO2 where available.
-    date = last day to include (YYYY-MM-DD, default today UTC); days = how many days back (max 14)."""
-    return await _range("sleeps", date, days)
+    """Sleep per night: duration, stages (deep/light/REM/awake), sleep score.
+    date = the morning/last day to include (YYYY-MM-DD, default today UTC); days = nights back (max 31)."""
+    a, b = _window(date, days, 31)
+    return await _get("sleep-service/sleep/dailySleepSummariesByDate", {"startDate": a, "endDate": b})
 
 
 @mcp.tool
-async def garmin_activities(date: str | None = None, days: int = 1):
+async def garmin_activities(date: str | None = None, days: int = 7, limit: int = 20):
     """Workouts and activities (runs, rides, walks, gym): type, duration, distance, calories, heart rate.
-    date = last day to include (YYYY-MM-DD, default today UTC); days = how many days back (max 14)."""
-    return await _range("activities", date, days)
+    date = last day to include (default today UTC); days = how many days back (max 90); limit = max activities (max 50)."""
+    a, b = _window(date, days, 90)
+    return await _get(
+        "activitylist-service/activities/search/activities",
+        {"start": 0, "limit": max(1, min(int(limit), 50)), "startDate": a, "endDate": b},
+    )
+
+
+@mcp.tool
+async def garmin_activity_detail(activity_id: int):
+    """Full details for one activity, using an activity id from garmin_activities."""
+    return await _get(f"activity-service/activity/{int(activity_id)}")
 
 
 @mcp.tool
 async def garmin_stress(date: str | None = None, days: int = 1):
-    """Detailed stress and body battery readings through the day.
-    date = last day to include (YYYY-MM-DD, default today UTC); days = how many days back (max 14)."""
-    return await _range("stressDetails", date, days)
+    """Daily stress levels. date = last day (default today UTC); days = how many days back (max 28)."""
+    a, b = _window(date, days, 28)
+    return await _get(f"usersummary-service/stats/stress/daily/{a}/{b}")
 
 
 @mcp.tool
-async def garmin_body_composition(date: str | None = None, days: int = 7):
-    """Weight, BMI, body fat and muscle mass entries from a Garmin scale or manual entry.
-    date = last day to include (YYYY-MM-DD, default today UTC); days = how many days back (max 14)."""
-    return await _range("bodyComps", date, days)
+async def garmin_steps(date: str | None = None, days: int = 7):
+    """Daily step counts and goals. date = last day (default today UTC); days = how many days back (max 60)."""
+    a, b = _window(date, days, 60)
+    return await _get(f"usersummary-service/stats/steps/daily/{a}/{b}")
+
+
+@mcp.tool
+async def garmin_heart_rate(date: str | None = None):
+    """Heart rate through one day (resting, min, max, time series). date = YYYY-MM-DD (default today UTC)."""
+    d = _parse_date(date).isoformat()
+    return await _get("wellness-service/wellness/dailyHeartRate", {"date": d})
+
+
+@mcp.tool
+async def garmin_hrv(date: str | None = None, days: int = 7):
+    """Heart rate variability summaries (recovery indicator). date = last day; days = how many days back (max 31)."""
+    a, b = _window(date, days, 31)
+    return await _get(f"hrv-service/hrv/daily/{a}/{b}")
+
+
+@mcp.tool
+async def garmin_body_battery(date: str | None = None, days: int = 7):
+    """Body Battery energy levels per day. date = last day; days = how many days back (max 31)."""
+    a, b = _window(date, days, 31)
+    return await _get("wellness-service/wellness/bodyBattery/reports/daily", {"startDate": a, "endDate": b})
+
+
+@mcp.tool
+async def garmin_weight(date: str | None = None, days: int = 30):
+    """Weight / body composition measurements (weights are in GRAMS). date = last day; days = how many days back (max 365)."""
+    a, b = _window(date, days, 365)
+    return await _get(f"weight-service/weight/range/{a}/{b}", {"includeAll": "true"})
 
 
 @mcp.tool
 async def garmin_raw_get(path: str, params_json: str = "{}"):
-    """Fallback: GET any Garmin endpoint under the API base, e.g. path='userMetrics'.
+    """Fallback: GET any Garmin Personal API path, e.g. path='fitnessage-service/fitnessage/v2/2026-12-22'.
     params_json is a JSON object of query parameters."""
     return await _get(path, json.loads(params_json or "{}"))
 
