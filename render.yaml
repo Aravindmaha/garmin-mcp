@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: garmin-mcp
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: GARMIN_API_KEY
+        sync: false
+      - key: MCP_AUTH_TOKEN
+        generateValue: true
